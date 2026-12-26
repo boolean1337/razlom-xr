@@ -4553,7 +4553,7 @@ function stitch(){
  for(let r of seams){
   let ok=true;mid.set(0,0,0);
   for(let {p,rest} of r){
-   if(p.island!==r[0].p.island||!p.skin.visible)ok=false;
+   if(p.island!==r[0].p.island||!p.skin.visible||p.gaping&&r.some(z=>z.p===p.parent))ok=false;
    mid.add(tmp.copy(rest).applyQuaternion(p.obj.quaternion).add(p.obj.position))
   }
   mid.divideScalar(r.length);
@@ -4873,7 +4873,7 @@ void evalWound(){
   float edge=min(dist,length(d)+n*1.7);
   redness=max(redness,1.-smoothstep(radius*.71,radius*1.57+.017*age,edge));
  }
- if(tissueMode==0&&cavity>.46)discard;
+ // Skin is an opaque recessed wound bed even where no underlying organ is intersected.
  if(tissueMode==1){
    if(cavity<.23)discard;
    vec3 uvw=(tissuePos-boundsMin)/boundsSpan;
@@ -4892,15 +4892,19 @@ function prepareShader(p){
  for(let g of [p.skin,p.muscle,p.blood,p.organ,p.bone]){
   let mode=g===p.skin?0:1;
   for(let o of g.children){
+   if(o.userData.section)continue;
    let m=o.material=o.material.clone();
    m.customProgramCacheKey=()=> 'localWoundV4';
    m.onBeforeCompile=shader=>{
     Object.assign(shader.uniforms,{skinBounds:{value:bounds.tex},boundsMin:{value:bounds.min},boundsSpan:{value:bounds.size},injury:{value:p.locations},cutAxis:{value:p.axes},woundCount:p.nCuts,tissueMode:{value:mode},localClock:p.shaderTime,sliceMode:p.sliceMode});
     shader.vertexShader='varying vec3 tissuePos;\n'+shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\n tissuePos=position;');
-    shader.fragmentShader=shader.fragmentShader.replace('void main() {',cutShader+'\nvoid main() {\n evalWound();').replace('#include <color_fragment>',`#include <color_fragment>
+    shader.fragmentShader=shader.fragmentShader.replace('void main() {',cutShader+'\nvoid main() {\n evalWound(); gl_FragDepth=gl_FragCoord.z; if(tissueMode==0 && cavity>0.0){float nearZ=0.022;float z=nearZ/max(.0001,1.0-gl_FragCoord.z);gl_FragDepth+=nearZ*(1./z-1./(z+.075*cavity));}').replace('#include <color_fragment>',`#include <color_fragment>
      if(sliceMode!=0 && tissueMode==0){
       if(!gl_FrontFacing)diffuseColor.rgb=vec3(.18,.002,.003);
       diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.38,.002,.003)*(.84+.16*grain(tissuePos)),redness*.96);
+      float sinew=sin(tissuePos.x*720.+sin(tissuePos.y*112.)*4.+tissuePos.z*181.);
+      vec3 bed=vec3(.115,.0028,.006)*(.94+.26*grain(tissuePos)+.18*sinew);
+      diffuseColor.rgb=mix(diffuseColor.rgb,bed,cavity);
      }`).replace('#include <roughnessmap_fragment>','#include <roughnessmap_fragment>\n roughnessFactor=mix(roughnessFactor,.41,redness);')
    }
   }
@@ -5007,7 +5011,7 @@ function rupture(child,d){
  let width=Math.min(child.w,child.d),n=child===waist||child===chest?40:child===jaw?15:24;
  for(let {cover,p,mid} of pair){
   cover.visible=!layer;
-  incision(p,mid,-width*.49);
+  p.cutSite={local:mid.clone(),r:width*.46};incision(p,mid,-width*.49);
   let loc=mid.clone();bleeds.push({p,loc,t:3.26,next:0});
   let pt=worldPt(p,mid);spray(pt,d,23,1.33);
   for(let k=0;k<4;k++)spray(pt,V(rand(-1,1),rand(.27,1.1),rand(-1,1)),4,1.95)
@@ -5020,11 +5024,13 @@ function rupture(child,d){
  sound(3200,.24,.35);sound(122,.24,.24,true)
 }
 function tissueStep(){
+ drawSections();
  let n=0,o=new T.Object3D();
- for(let [p,data] of rims)for(let {cover} of data.pair)cover.visible=p.loose&&!layer;
+ for(let [p,data] of rims)for(let {cover} of data.pair)cover.visible=!!(p.loose||p.gaping)&&!layer;
  for(let j=filaments.length-1;j>=0;j--){
   let f=filaments[j],a=worldPt(f.p,f.a),b=worldPt(f.q,f.b),diff=b.clone().sub(a),len=diff.length();
-  f.life-=dt;
+  if(!f.bind&&!f.yielding?.gaping)f.life-=dt;
+  if(f.yielding&&!f.yielding.gaping&&!f.yielding.loose)f.life=0;
   if(f.life<=0||len>f.limit){
    if(len>f.limit){spray(a,diff.clone().normalize(),2,1.31);if(j%3===0)sound(1700,.073,.14)}
    filaments.splice(j,1);continue
@@ -5194,7 +5200,7 @@ function fall(){
 function sever(p,pt,d){
  if(p===pelvis)p=waist;
  if(!p.link||!world.constraints.includes(p.link))return;
- world.removeConstraint(p.link);p.link=null;p.loose=true;
+ world.removeConstraint(p.link);p.link=null;p.loose=true;p.gaping=false;
  function island(a){a.island=p;a.b.collisionFilterGroup=8;a.b.collisionFilterMask=15;a.b.wakeUp();for(let t of parts)if(t.parent===a&&t.link)island(t)}
  island(p);reveal(p);
  if(p===head||p===waist||p===chest||p.name==='Бедро'||p.name==='Голень')fall();
@@ -5270,6 +5276,8 @@ function stepBodies(h){
    if(p===head||p===chest||p===jaw)reactPose(p,rot);
    b.angularVelocity.scale(1-10*h,b.angularVelocity);b.angularVelocity.vadd(cv(rot.multiplyScalar(h)),b.angularVelocity)
   }
+  let assist=rigidSupport(p);
+  if(assist){let a=posture(p).sub(b.position).multiplyScalar(59*assist).addScaledVector(vec(b.velocity),-6.1*assist);a.y+=9.81*assist;b.force.copy(a.multiplyScalar(b.mass))}
   limitJoint(p,h);b.angularVelocity.scale(Math.min(1,12/(b.angularVelocity.length()+1e-6)),b.angularVelocity)
  }
  if(held){
@@ -5282,7 +5290,7 @@ function stepBodies(h){
    b.angularVelocity.copy(vec(q).multiplyScalar(q.w<0?-28:28).clampLength(0,14))
   }
  }
- grabForces(h);world.step(h)
+ grabForces(h);springSections(h);world.step(h)
 }
 let acc=0;
 function physics(){
@@ -5365,6 +5373,7 @@ function lodge(t,hit,start=.014){
  let local=p.obj.worldToLocal(pt.clone()),dir=d.clone().applyQuaternion(p.obj.quaternion.clone().invert());
  let s=t.stuck={p,local,dir,pushed:true,pressure:0,speed:.03,origin:wrist.clone(),distance:0,velocity:0,wait:0};
  p.cut=clamp(Math.max(p.cut||0,start),.01,.985);
+ if(p.joined)s.partial=p.joined;
  if(p===melon){
   if(!p.cutYaw&&!p.plane){p.cutYaw=Math.atan2(-dir.x,-dir.z)||.00001;for(let h of p.halves)h.obj.rotation.y=p.cutYaw}
   s.dir.set(-Math.sin(p.cutYaw),0,-Math.cos(p.cutYaw));if(p.plane)s.dir.copy(F).applyQuaternion(p.plane.rot);splitView(p.cut)
@@ -5417,6 +5426,17 @@ function advance(t){
  else if(s.wound){
   s.wound.r=.009+p.cut*.036;
   s.wound.axis.copy(s.cross).multiplyScalar(.012+Math.min(.18,p.w*.51)*p.cut)
+ }
+ if(p!==melon){
+  if(!s.partial&&!s.failed&&p.cut>=.35){
+   s.failed=!divide(p,s.local,V(0,1,0),{feed:s.dir,depth:p.cut,span:p.d});
+   if(p.joined)s.partial=p.joined
+  }
+  if(s.partial){
+   if(!sections.has(s.partial)){extract(t,true);return}
+   extendSection(s.partial,p.cut);
+   if(!sections.has(s.partial)){extract(t,true);return}
+  }
  }
  if(Math.floor(v*12)!==Math.floor(p.cut*12)){
   buzz('right',clamp(resist*.21),48);sound(430+380*resist,.1,.11);
@@ -5543,7 +5563,7 @@ function reset(){
  }
  for(let p of parts){
   if(p.link)world.removeConstraint(p.link);
-  p.island=null;p.loose=false;p.tear=null;p.sliceStress=0;p.damage=p.cut=0;p.marks.clear();let b=p.b;
+  p.island=null;p.loose=false;p.gaping=false;p.lastPull=-1;p.tear=null;p.sliceStress=0;p.damage=p.cut=0;p.marks.clear();let b=p.b;
   b.position.copy(p.home);b.quaternion.set(0,0,0,1);b.velocity.setZero();b.angularVelocity.setZero();b.force.setZero();b.torque.setZero();b.collisionFilterGroup=2;b.collisionFilterMask=15;b.aabbNeedsUpdate=true;b.wakeUp();join(p);sync(p);reveal(p)
  }
  for(let p of plates){p.angle=p.v=0;p.marks?.clear()}
@@ -5685,6 +5705,7 @@ function grabForces(h){
   if(!standing&&!a.p.island&&a.target.distanceTo(a.initial)>.54)load+=.11
  }
  stretch=0;
+ if(sectionHeld(pair))return;
  if(pair.length===2&&pair[0].p===pair[1].p){
    let [a,b]=pair,p=a.p;
    let axis=localPt(p,b.target).sub(localPt(p,a.target)).normalize();
@@ -5692,14 +5713,15 @@ function grabForces(h){
    stretch=clamp((p.pull||0)/.46);
    if(stretch>=1){
     let center=a.off.clone().lerp(b.off,.5);center.addScaledVector(axis,-.34*center.dot(axis));
-    p.pull=0;if(!divide(p,center,axis))return
+    p.pull=0;let feed=V(0,0,-1).applyQuaternion(p.obj.quaternion.clone().invert());
+    if(!divide(p,center,axis,{depth:.48,feed,span:Math.max(p.d,.08)}))return
    }
    return
   }
   if(j?.link){
   let strain=clamp((load-.042)/(.108+j.toughness*.083),0,1.85);
   j.strain=clamp((j.strain||0)+h*(strain>.12?strain*2.7:-.54)/Math.max(.53,j.toughness),0,1);
-  stretch=j.strain;
+  stretch=j.strain;j.lastPull=time;yieldJoint(j,pair[0],pair[1]);
   if(j.strain>.12&&!j.tear){
    let m=rims.get(j).center;
    j.tear=[incision(j,m.clone().sub(j.home),-.023),incision(j.parent,m.clone().sub(j.parent.home),-.023)];
@@ -5822,6 +5844,16 @@ function sliceFruit(t,h,vel,normal,edge,forward,speed){
 }
 function traceTissue(t,h,dp,speed,along,across,normal){
  let p=h.p,local=localPt(p,h.pt),state=channels.get(p),amount=across+along*.41;
+ if(p.joined){
+  let s=p.joined,n=s.axis.clone().applyQuaternion(s.p.obj.quaternion);
+  let progress=across+.19*along;
+  if(dp.dot(s.feed.clone().applyQuaternion(s.p.obj.quaternion))<0)return;
+  if(progress>.00007&&Math.abs(n.dot(normal))>.39){
+   extendSection(s,s.progress+progress*t.power*(.78+clamp(speed/4)*.43)/s.span);
+   buzzCut(speed,h.pt,dp.clone().normalize())
+  }
+  return
+ }
  if(!state||time-state.lastTime>.16||state.last.distanceTo(local)>.084){
   let w=incision(p,local,.008);
   state={lastTime:time,first:local.clone(),last:local.clone(),w,joint:nearestJoint(p,h.pt),work:0};
@@ -5850,8 +5882,10 @@ function traceTissue(t,h,dp,speed,along,across,normal){
  if(across>.00008&&time-(p.lastSlice??-1)>.22){
   cut.stress+=work*(across/Math.max(.00001,amount))*1.6/extent;
   p.cut=clamp(cut.stress);
-  if(p.cut>=1){
-   let ok=divide(p,cut.at,cut.n);
+  if(p.cut>=.35){
+   let ok=divide(p,cut.at,cut.n,{feed:dir,depth:p.cut,span:extent});
+   if(ok){channels.delete(p);return}
+   if(p.cut<1)return;
    if(!ok&&state.joint?.link)sever(state.joint,h.pt,dp.clone().normalize());
    p.cut=0;p.slash=null;channels.delete(p)
   }
@@ -5882,7 +5916,7 @@ function trackedCut(){
   for(let j=1;j<rows.length;j++){
    let base=next[j-1],axis=next[j].clone().sub(base),len=axis.length();axis.normalize();
    for(let p of list){
-    if(p.open||time-(p.lastSlice??-1)<.145)continue;
+    if(p.open||!p.joined&&time-(p.lastSlice??-1)<.145)continue;
     let h=chordHit(p,base,axis,len);if(!h)continue;
     let v=next[j-1].clone().lerp(next[j],h.u).sub(prev[j-1].clone().lerp(prev[j],h.u));
     let entry=hits.get(p);
@@ -5893,8 +5927,9 @@ function trackedCut(){
     }
    }
   }
-  bladeTouch=null;
+  bladeTouch=null;let worked=new Set();
   for(let hit of hits.values()){
+   if(hit.p.joined&&worked.has(hit.p.joined))continue;
    if(!bladeTouch||bladeTouch.depth<hit.depth)bladeTouch={p:hit.p,tool:t,depth:hit.depth};
    let v=hit.vel,travel=v.length(),speed=travel*steps/Math.max(.004,realDt);
    if(travel<.00018||speed<.028)continue;
@@ -5903,8 +5938,9 @@ function trackedCut(){
    let across=Math.max(0,push);
    if(across+draw<flat*.57||across+draw<.00013)continue;
    if(hit.p===melon)sliceFruit(t,hit,v,normal,edge,forward,speed);
-   else traceTissue(t,hit,v,speed,draw,across,normal)
+   else {traceTissue(t,hit,v,speed,draw,across,normal);if(hit.p.joined)worked.add(hit.p.joined)}
   }
+  for(let s of sections)bridgeContact(s,prev,next,normal);
   ca=cb;qa=qb
  }
  if(dist/Math.max(.004,realDt)>3.4&&time-lastSwipeTime>.33){sound(720,.13,.14);lastSwipeTime=time}
@@ -5980,6 +6016,15 @@ function touchHand(i){
  if(popped){pick=popped;where=pick.obj.position.clone()}
  if(!pick||pick===grabs[1-i]?.p&&pick.kind!=='part')return;
  if(pick.tool&&!i){take(pick,'right');return}
+ if(c.source?.gamepad?.buttons[0]?.pressed){
+  let best=.14,access=null;
+  for(let part of parts){
+   if(!part.cutSite||![waist,chest,pelvis].includes(part.sourcePart||part)||viscera.some(v=>v.owner===part))continue;
+   let dist=worldPt(part,part.cutSite.local).distanceTo(pos);
+   if(dist<best){best=dist;access=part}
+  }
+  if(access){pick=drawOrgan(access,access.cutSite);where=pick.obj.position.clone()}
+ }
  if((pick===waist||pick===chest)&&!pick.sliced){
   let w=pick.wounds.find(w=>w.r>.014&&worldPt(pick,w.local).distanceTo(pos)<w.r+.096);
   if(w&&!viscera.some(a=>a.owner===pick)){
@@ -6003,7 +6048,7 @@ function moveHand(i,on){
 const viscera=[];
 function drawOrgan(owner,w){
  let loc=w.local.clone(),pt=worldPt(owner,loc),g=new T.Group();
- let gut=owner===waist;
+ let gut=(owner.sourcePart||owner)!==chest;
  ball(g,gut?flesh:meat,.034,.045,.038);ball(g,gut?fiber:meat,.021,.027,.029,.016,.018,.008);
  let it=prop(gut?'Петля кишечника':'Фрагмент ткани',g,pt,.21,new C.Sphere(.035),'organ');
  it.b.collisionFilterMask=1|4;
@@ -6020,7 +6065,8 @@ function updateViscera(){
   let a=pt,o=new T.Object3D();
   for(let k=1;k<=18;k++){
    let f=k/18,b=pt.clone().lerp(end,f);
-   b.y-=Math.sin(f*PI)*Math.min(.13,d*.37);b.z+=Math.sin(f*PI)*.048;
+   b.y-=Math.sin(f*PI)*Math.min(.18,d*.47);b.z+=Math.sin(f*PI)*.059;
+   b.x+=Math.sin(f*TAU*1.65+time*2.7)*Math.sin(f*PI)*.024*clamp(1-d);
    let v=b.clone().sub(a);o.position.copy(a).lerp(b,.5);o.scale.set(gut?.015:.006,v.length()+.005,gut?.015:.006);
    o.quaternion.setFromUnitVectors(Y,v.normalize());o.updateMatrix();strand.setMatrixAt(k-1,o.matrix);a=b
   }
@@ -6063,7 +6109,8 @@ function rebuildCollider(p,bounds,mass){
  b.mass=mass;b.addShape(cbox(d.x,d.y,d.z),cv(mid));b.updateMassProperties();b.aabbNeedsUpdate=true;b.wakeUp();
  p.pieceBox=bounds;p.sliced=true
 }
-function divide(p,origin,axis){
+function divide(p,origin,axis,partial=null){
+ if(p.joined){breakSection(p.joined);return true}
  if(!p.skin||parts.length>=baseCount+30||axis.length()<.001)return false;
  axis=axis.clone().normalize();
  if(p.link&&pivotOf(p).sub(p.home).sub(origin).dot(axis)>0)axis.negate();
@@ -6079,6 +6126,8 @@ function divide(p,origin,axis){
  let q=segment(p.name+' · часть',home.x,home.y,home.z-Z,dims.x,dims.y,dims.z,Math.max(.15,mass*share),null,null,.52);
  q.island=q;q.b.position.copy(worldPt(p,extra));q.b.quaternion.copy(p.b.quaternion);q.b.velocity.copy(p.b.velocity);q.b.objectData=q;
  q.wounds=[];q.shaderTime={value:0};q.sliceMode={value:1};q.nCuts={value:0};q.locations=Array.from({length:8},()=>new T.Vector4());q.axes=Array.from({length:8},()=>new T.Vector4());
+ q.sourcePart=p.sourcePart||p;
+ let map=crossMap(p,edges,center,axis);
  sync(q);p.skin.clear();
  for(let k=0;k<2;k++){
   let dst=k?q:p,delta=k?extra:V(),sign=k?1:-1;
@@ -6087,22 +6136,23 @@ function divide(p,origin,axis){
    let geo=new T.BufferGeometry();s.geo=geo;
    for(let [key,arr,n] of [['position',s.pos,3],['normal',s.norm,3],['uv',s.uv,2]])geo.setAttribute(key,new T.Float32BufferAttribute(arr,n));
    geo.setIndex(s.idx);geo.translate(-delta.x,-delta.y,-delta.z);
-   let m=k?o.material.clone():o.material;
-   if(k){m.onBeforeCompile=()=>{};m.customProgramCacheKey=()=>''}
-   let obj=mesh(dst.skin,geo,m);obj.frustumCulled=false;cutMeshes.add(obj)
-  }
-  let pos=[],uv=[],norm=[],cuts=[];
-  for(let [a,b] of edges){
-   let k0=pos.length/3;
-   for(let v of [a,b,center]){
-    pos.push(...v.clone().sub(delta).toArray());uv.push(0,0);norm.push(...axis.clone().multiplyScalar(-sign).toArray())
+   let m=o.material.clone();
+   // Кровоподтёк следует границе разреза даже на отделённой половине.
+   if(!o.userData.section){
+    let tint=[],point=V();
+    for(let j=0;j<s.pos.length;j+=3){
+     point.fromArray(s.pos,j);
+     let d=Math.abs(point.sub(origin).dot(axis)),f=clamp(1-d/(.017+.012*Math.sin(point.x*141+point.z*87)**2));
+     tint.push(1-f*.41,1-f*.982,1-f*.958)
+    }
+    geo.setAttribute('color',new T.Float32BufferAttribute(tint,3));m.vertexColors=true
    }
-   cuts.push(k0,k0+1,k0+2)
+   m.onBeforeCompile=()=>{};m.customProgramCacheKey=()=>'';
+   let obj=mesh(dst.skin,geo,m);obj.userData.section=!!o.userData.section;obj.frustumCulled=false;cutMeshes.add(obj)
   }
-  let cap=new T.BufferGeometry();cap.setIndex(cuts);
-  cap.setAttribute('position',new T.Float32BufferAttribute(pos,3));cap.setAttribute('normal',new T.Float32BufferAttribute(norm,3));cap.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
-  cutMeshes.add(mesh(dst.skin,cap,rawInside));
+  endFace(dst,edges,center,axis,delta,sign,map);
   let loc=center.clone().sub(delta);
+  dst.cutSite={local:loc.clone(),n:axis.clone().multiplyScalar(-sign),r:Math.min(.113,map.radius*.61)};
   bleeds.push({p:dst,loc,t:2.6,next:0});
   rebuildCollider(dst,boxes[k].clone().translate(delta.clone().negate()),Math.max(.15,mass*(k?share:1-share)))
  }
@@ -6122,6 +6172,10 @@ function divide(p,origin,axis){
   let a=edges[Math.floor(i*edges.length/Math.min(24,edges.length))][0].clone().lerp(center,rand(.05,.84));
   filaments.push({p,q,a,b:a.clone().sub(extra),r:rand(.001,.004),limit:rand(.041,.19),life:rand(.5,2.1),color:new T.Color(0xbf2020)})
  }
+ if(partial){
+  p.wounds.length=0;pushCuts(p);p.slash=null;p.lastSlice=q.lastSlice=time;
+  attachSection(p,q,edges,center,extra,axis,partial);reveal(p);reveal(q);return true
+ }
  let normal=axis.clone().applyQuaternion(p.obj.quaternion);
  q.b.velocity.vadd(cv(normal.clone().multiplyScalar(1.48)),q.b.velocity);
  if([chest,head,waist,pelvis].includes(p)||p.name==='Голень'||p.name==='Бедро')fall();
@@ -6129,13 +6183,14 @@ function divide(p,origin,axis){
  spray(worldPt(p,center),normal,33,1.67);thud();buzz('right',.84,72);buzz('left',.32,58);return true
 }
 function restoreMeshes(){
+ resetSections();
  for(let {strand} of viscera){strand.removeFromParent();strand.geometry.dispose();strand.dispose()}viscera.length=0;
  for(let p of parts.slice(baseCount)){p.obj.removeFromParent();world.removeBody(p.b);p.boundTex?.dispose()}
  parts.length=baseCount;
- for(let o of cutMeshes)o.geometry.dispose();cutMeshes.clear();
+ for(let o of cutMeshes){o.geometry.dispose();if(!o.userData.section)o.material.dispose()}cutMeshes.clear();
  seams.length=0;for(let r of firstSeams)seams.push(r.slice());
  for(let {p,parent,mass,shape,skin} of originalLinks){
-  p.parent=parent;p.slash=null;p.pull=0;p.lastSlice=-1;
+  p.parent=parent;p.cutSite=null;p.slash=null;p.pull=0;p.lastSlice=-1;
   if(!p.sliced)continue;
   p.skin.clear();for(let o of skin)p.skin.add(o);
   p.sliced=false;p.pieceBox=null;
@@ -6144,6 +6199,261 @@ function restoreMeshes(){
 }
 
 // Кисти VR
+
+// Срез через локальные треугольники мышц, органов, сосудов и костей.
+// Карту поперечного сечения строим один раз, с одними координатами для обеих сторон.
+const sectionMaps=new Set(),sections=new Set();
+function crossMap(p,edges,center,normal){
+ let u=normal.clone().cross(Math.abs(normal.z)<.87?V(0,0,1):Y).normalize(),v=normal.clone().cross(u);
+ let radius=Math.max(.012,...edges.map(([a,b])=>Math.max(a.distanceTo(center),b.distanceTo(center))))*1.03;
+ const N=192,scale=.5*N/radius,source=p.sourcePart||p;
+ let origin=center.clone().add(p.home).sub(source.home);
+ let data=new Uint8Array(N*N*4),height=new Float32Array(N*N);
+ // Seeds use plane coordinates so both broken faces agree.
+ for(let i=0;i<N*N;i++){
+  let x=i%N,y=i/N|0,w=Math.sin(x*.31+Math.sin(y*.19)*1.5+Math.sin(y*.086)*4)+.48*Math.sin(x*.74+y*.14)+.46*Math.cos(y*.28-x*.17);
+  let a=rand(.91,1.08);data.set([(115+18*w)*a,(13+4*w)*a,(21+3*w)*a,255],4*i);height[i]=w*.00081
+ }
+ function paint(x,y,color,kind,t){
+  let j=y*N+x,k=j*4;
+  let str=Math.sin(.86*y+.28*x+Math.sin(.21*x)*1.7);
+  let f=rand(.84,1.04)*(.8+.24*t+.116*str);
+  let r=(color>>16)&255,g=(color>>8)&255,b=color&255;
+  if(kind===1){r*=.93;g*=.78;b*=.8}
+  if(kind===3&&t<.77){r=147;g=64;b=51}
+  if(t<.11&&kind!==3){r+=19;g+=18;b+=15}
+  data[k]=Math.min(255,r*f);data[k+1]=Math.min(255,g*f);data[k+2]=Math.min(255,b*f);
+  height[j]=[.0016,.009,.006,.008][kind]*(.12+.88*Math.sqrt(t))+rand(-.00052,.00052)
+ }
+ let groups=[source.muscle,source.organ,source.blood,source.bone];
+ for(let kind=0;kind<4;kind++)for(let m of groups[kind].children){
+  let g=m.geometry,A=g.attributes.position,I=g.index?.array,rows=Array.from({length:N},()=>[]);
+  let co=m.material.color.getHex(),a=V(),b=V(),c=V();
+  if(kind===3&&co===bones.color.getHex())co=0xf6d8ae;
+  function cross(a,b,da,db){let k=da/(da-db);return [(a.dot(u)+(b.dot(u)-a.dot(u))*k)*scale+N/2,(a.dot(v)+(b.dot(v)-a.dot(v))*k)*scale+N/2]}
+  for(let j=0;j<(I?.length||A.count);j+=3){
+   a.fromBufferAttribute(A,I?I[j]:j).sub(origin);b.fromBufferAttribute(A,I?I[j+1]:j+1).sub(origin);c.fromBufferAttribute(A,I?I[j+2]:j+2).sub(origin);
+   let da=a.dot(normal),db=b.dot(normal),dc=c.dot(normal);
+   if((da<0)===(db<0)&&(da<0)===(dc<0))continue;
+   let line=[];if((da<0)!==(db<0))line.push(cross(a,b,da,db));if((db<0)!==(dc<0))line.push(cross(b,c,db,dc));if((dc<0)!==(da<0))line.push(cross(c,a,dc,da));
+   let [[x,y],[X,Y]]=line;
+   for(let row=Math.max(0,Math.ceil(Math.min(y,Y)));row<Math.min(N,Math.max(y,Y));row++)rows[row].push(x+(X-x)*(row-y)/(Y-y))
+  }
+  rows.forEach((xs,y)=>{
+   xs.sort((a,b)=>a-b);
+   for(let j=1;j<xs.length;j+=2){
+    let x0=xs[j-1],x1=xs[j];
+    for(let x=Math.max(0,Math.ceil(x0));x<Math.min(x1,N);x++)paint(x,y,co,kind,1-Math.abs(2*(x-x0)/(x1-x0)-1))
+   }
+  })
+ }
+ let tex=new T.DataTexture(data,N,N);tex.colorSpace=T.SRGBColorSpace;tex.magFilter=T.LinearFilter;tex.minFilter=T.LinearFilter;tex.needsUpdate=true;
+ let mat=new T.MeshStandardMaterial({map:tex,bumpMap:tex,bumpScale:.0018,roughness:.48,metalness:.015,side:T.DoubleSide});
+ sectionMaps.add(mat);
+ return {u,v,radius,mat,height,N}
+}
+function endFace(dst,edges,center,normal,delta,sign,map){
+ let {u,v,radius,mat,height,N}=map;
+ let pos=[],uv=[],idx=[],lookup=new Map(),fixed=normal.clone().multiplyScalar(sign);
+ let count=clamp(Math.round(radius*144),8,22);
+ function add(a,t){
+  let w=a.clone().sub(center).multiplyScalar(t),x=.5+.5*w.dot(u)/radius,y=.5+.5*w.dot(v)/radius;
+  let key=Math.round(x*1e5)+','+Math.round(y*1e5);
+  if(lookup.has(key))return lookup.get(key);
+  let inside=clamp((1-t)*7),h=height[clamp(Math.floor(y*N),0,N-1)*N+clamp(Math.floor(x*N),0,N-1)];
+  let depth=inside*(Math.min(.011,radius*.14)-h);
+  let point=w.add(center).sub(delta).addScaledVector(fixed,depth);
+  let i=pos.length/3;pos.push(...point.toArray());uv.push(x,y);lookup.set(key,i);return i
+ }
+ let endpoints=new Map();
+ for(let [a,b] of edges){
+  let n=Math.max(1,Math.min(12,Math.ceil(a.distanceTo(b)/.011)));
+  for(let l=0;l<n;l++){
+   let f=a.clone().lerp(b,l/n),g=a.clone().lerp(b,(l+1)/n),j0=add(f,0),j1=j0;
+   for(let i=1;i<=count;i++){
+    let j2=add(f,i/count),j3=add(g,i/count);
+    if(i>1)idx.push(j0,j1,j3);idx.push(j0,j3,j2);j0=j2;j1=j3
+   }
+  }
+  for(let z of [a,b]){
+   let key=z.toArray().map(a=>Math.round(a*10000)).join('/');
+   if(endpoints.has(key))endpoints.delete(key);else endpoints.set(key,z)
+  }
+ }
+ // Контуры, прерванные на границе сустава, замыкаются последовательно.
+ let ends=[...endpoints.values()];
+ while(ends.length>=2){
+  let a=ends.pop();ends.sort((b,c)=>c.distanceToSquared(a)-b.distanceToSquared(a));let b=ends.pop();
+  let i0=add(a,0),i1=i0;
+  for(let l=1;l<=count;l++){
+   let i2=add(a,l/count),i3=add(b,l/count);
+   if(l>1)idx.push(i0,i1,i3);idx.push(i0,i3,i2);i0=i2;i1=i3
+  }
+ }
+ let geo=new T.BufferGeometry();geo.setIndex(idx);geo.setAttribute('position',new T.Float32BufferAttribute(pos,3));
+ geo.setAttribute('uv',new T.Float32BufferAttribute(uv,2));geo.computeVertexNormals();
+ let o=mesh(dst.skin,geo,mat);o.userData.section=true;o.frustumCulled=false;cutMeshes.add(o)
+}
+function attachSection(p,q,edges,mid,extra,n,info){
+ let axis=n.clone().normalize(),feed=info.feed.clone();feed.addScaledVector(axis,-axis.dot(feed));
+ if(feed.lengthSq()<.001)feed=V(0,0,-1).cross(axis);
+ if(feed.lengthSq()<.001)feed=X.clone();feed.normalize();
+ let vertices=edges.flat(),end=vertices.reduce((a,b)=>a.dot(feed)>b.dot(feed)?a:b);
+ let hinge=mid.clone().lerp(end,.78),a=hinge,b=hinge.clone().sub(extra);
+ let hingeLink=new C.PointToPointConstraint(p.b,cv(a),q.b,cv(b),1200);hingeLink.collideConnected=false;world.addConstraint(hingeLink);
+ let pivot=axis.clone().cross(feed).normalize();
+ let geo=new T.BufferGeometry(),pos=new T.BufferAttribute(new Float32Array(edges.length*18),3);
+ geo.setAttribute('position',pos);let bridge=mesh(scene,geo,rawInside);bridge.frustumCulled=false;
+ let link={p,q,a,b,hingeLink,axis,feed,pivot,mid,extra,edges,bridge,progress:info.depth,span:info.span,age:0,stress:0,last:time,open:0,pressed:0};
+ p.joined=q.joined=link;sections.add(link);
+ p.cut=q.cut=link.progress;
+ for(let f of filaments)if(f.p===p&&f.q===q){f.bind=link;f.life=4;f.limit=rand(.06,.27)}
+ flinch(p,axis,.19);buzz(sideName(primary),.53,43);sound(1680,.135,.18);
+ return link
+}
+function breakSection(s,kick=.33){
+ if(!sections.delete(s))return;
+ let {p,q,axis,mid,bridge}=s;
+ world.removeConstraint(s.hingeLink);bridge.removeFromParent();bridge.geometry.dispose();
+ p.joined=q.joined=null;p.cut=q.cut=0;p.slash=q.slash=null;
+ p.lastSlice=q.lastSlice=time;
+ let d=axis.clone().applyQuaternion(p.obj.quaternion);
+ q.b.velocity.vadd(cv(d.clone().multiplyScalar(kick)),q.b.velocity);
+ for(let f of filaments)if(f.bind===s){f.bind=null;f.life=rand(.35,2.4)}
+ if([head,chest,waist,pelvis].includes(p)||p.name==='Голень'||p.name==='Бедро')fall();
+ spray(worldPt(p,mid),d,21,1.45);sound(2430,.19,.3);thud();buzz('right',.82,62);buzz('left',.62,48)
+}
+function extendSection(s,portion){
+ if(!sections.has(s))return;
+ s.progress=clamp(Math.max(s.progress,portion));s.p.cut=s.q.cut=s.progress;s.last=time;
+ if(s.progress>=.997)breakSection(s)
+}
+function descendant(p,root){
+ for(let a=p;a;a=a.link?a.parent:null)if(a===root)return true;
+ return false
+}
+function springSections(h){
+ relaxJoints(h);
+ for(let s of sections){
+  let {p,q,pivot,axis,mid,extra}=s;s.age+=h;
+  let stretchForce=s.pressed;s.pressed=0;
+  for(let g of grabs)if(g&&(descendant(g.p,q)||descendant(g.p,p))){
+   let displacement=g.target.distanceTo(worldPt(g.p,g.off));
+   stretchForce+=clamp((displacement-.036)*6,0,1.9)
+  }
+  if(held&&(held.item===q||held.item===p))stretchForce+=clamp(held.pos.distanceTo(held.item.obj.position)*4-.18,0,2);
+  let tension=worldPt(p,s.a).distanceTo(worldPt(q,s.b));
+  let localGrav=V(0,-1,0).applyQuaternion(p.obj.quaternion.clone().invert());
+  let weight=clamp(.27+.6*Math.abs(axis.dot(localGrav))+.13*q.b.mass,.3,1.7);
+  let loosen=clamp((s.progress-.28)/.72);
+  let angle=(.12+.92*loosen+.16*loosen*loosen)*weight;
+  s.open+=(angle-s.open)*(1-Math.exp(-h*(time-s.last>.06?4.6:2.4)));
+  let target=p.obj.quaternion.clone().multiply(Q().setFromAxisAngle(pivot,s.open));
+  let err=target.multiply(q.obj.quaternion.clone().invert());
+  let moment=vec(err).multiplyScalar((err.w<0?-1:1)*(rigidSupport(q)?480:285)).addScaledVector(vec(q.b.angularVelocity).sub(p.b.angularVelocity),-15);
+  q.b.angularVelocity.vadd(cv(moment.multiplyScalar(h).clampLength(0,2.5)),q.b.angularVelocity);
+  if(s.age>.09){
+   let stress=stretchForce*1.4+clamp((tension-.048)*5,0,.44);
+   if(s.progress>.885&&time-s.last>.28)stress+=.19*weight;
+   if(stress>.02){s.progress=clamp(s.progress+h*stress);p.cut=q.cut=s.progress}
+   if(s.progress>=.997)breakSection(s,.19)
+  }
+ }
+}
+function drawSections(){
+ for(let {p,q,mid,extra,edges,bridge,feed,progress} of sections){
+  let attr=bridge.geometry.attributes.position,k=0;
+  let furthest=Math.max(.005,...edges.map(([a])=>a.clone().sub(mid).dot(feed)));
+  for(let [a,b] of edges){
+   if(a.clone().lerp(b,.5).sub(mid).dot(feed)<furthest*(progress*1.84-.9))continue;
+   let A=worldPt(p,a),B=worldPt(p,b),C=worldPt(q,a.clone().sub(extra)),D=worldPt(q,b.clone().sub(extra));
+   for(let v of [A,B,C,B,D,C])attr.setXYZ(k++,v.x,v.y,v.z)
+  }
+  attr.needsUpdate=true;bridge.geometry.setDrawRange(0,k);bridge.geometry.computeVertexNormals()
+ }
+}
+function resetSections(){
+ for(let s of sections){world.removeConstraint(s.hingeLink);s.bridge.removeFromParent();s.bridge.geometry.dispose();s.p.joined=s.q.joined=null}
+ sections.clear();for(let m of sectionMaps){m.map.dispose();m.dispose()}sectionMaps.clear()
+}
+
+// Волокна сустава растягиваются до того, как две части потеряют связь.
+function yieldJoint(j,a,b){
+ if(!j.link||!rims.has(j))return;
+ let f=clamp((j.strain-.18)/.82),limit=j===jaw?.048:j===head?.089:j===chest||j===waist?.12:.081;
+ let pivot=pivotOf(j).sub(j.home);
+ let target=a.target.clone().sub(a.initial);
+ if(b)target.sub(b.target.clone().sub(b.initial));
+ if(!descendant(a.p,j))target.negate();
+ if(target.length()<.015)return;
+ let dir=target.normalize().applyQuaternion(j.obj.quaternion.clone().invert());
+ j.link.pivotA.copy(pivot.addScaledVector(dir,-limit*f*f));
+ if(f>.39&&!j.gaping){
+  j.gaping=true;
+  let {common,center}=rims.get(j);
+  for(let i=0;i<32;i++){
+   let x=common[Math.floor(i*common.length/32)].clone().lerp(center,rand(.04,.62));
+   filaments.push({p:j,q:j.parent,a:x.clone().sub(j.home),b:x.clone().sub(j.parent.home),limit:rand(.058,.258),r:rand(.0012,.0042),color:new T.Color([0x900707,0xd64442,0xff8674][i%3]),life:3.3,yielding:j})
+  }
+  sound(1200,.22,.21)
+ }
+ if(j.gaping&&f<.12)j.gaping=false
+}
+function relaxJoints(h){
+ for(let p of originalParts)if(p.link&&p.strain>0&&time-(p.lastPull??-10)>.055){
+  p.strain=Math.max(0,p.strain-h*.86);
+  let pt=pivotOf(p).sub(p.home);
+  p.link.pivotA.copy(vec(p.link.pivotA).lerp(pt,clamp(h*13)));
+  if(p.strain<.28)p.gaping=false
+ }
+}
+function sectionHeld(pair){
+ for(let s of sections){
+  let onQ=pair.filter(g=>descendant(g.p,s.q)),onP=pair.filter(g=>descendant(g.p,s.p));
+  if(!onQ.length&&!onP.length)continue;
+  if(onQ.length&&onP.length){
+   let a=onQ[0],b=onP[0],len=a.target.distanceTo(b.target)-a.initial.distanceTo(b.initial);
+   s.pressed=clamp((len-.032)*8,0,2)
+  }
+  stretch=s.progress;return true
+ }
+ return false
+}
+function rigidSupport(p){
+ if(!standing)return 0;
+ let s=p.island?.joined;
+ if(!s||s.q!==p.island)return 0;
+ let core=s.p.sourcePart||s.p;
+ if(![chest,waist,head,pelvis].includes(core))return 0;
+ return clamp(1.13-s.progress*.78,.26,.86)
+}
+
+
+// После расхождения краёв сталь может пройти между поверхностями обоих тел.
+// Дополнительно пересекаем траекторию кромки с оставшейся перемычкой.
+function bridgeContact(s,prev,next,normal){
+ let {p,feed,mid,axis,pivot}=s,inv=p.obj.quaternion.clone().invert();
+ if(Math.abs(normal.clone().applyQuaternion(inv).dot(axis))<.46)return;
+ let origin=p.obj.position,limit=Math.max(.028,s.span*.29),furthest=-Infinity;
+ if(!s.range){
+  let values=s.edges.flat().map(a=>a.clone().sub(mid).dot(feed));
+  s.range=[Math.min(...values),Math.max(...values)]
+ }
+ let [lo,hi]=s.range;
+ for(let j=1;j<next.length;j++){
+  let a=next[j-1].clone().sub(origin).applyQuaternion(inv).sub(mid);
+  let b=next[j].clone().sub(origin).applyQuaternion(inv).sub(mid);
+  let d=b.clone().sub(a);
+  let u=clamp(-a.dot(pivot)/(Math.abs(d.dot(pivot))<.0001?.0001:d.dot(pivot)));
+  let x=a.addScaledVector(d,u),lateral=Math.abs(x.dot(pivot));
+  if(lateral>limit||Math.abs(x.dot(axis))>limit*.95)continue;
+  let v=next[j-1].clone().lerp(next[j],u).sub(prev[j-1].clone().lerp(prev[j],u)).applyQuaternion(inv);
+  if(v.dot(feed)<.00015)continue;
+  let k=(x.dot(feed)-lo)/Math.max(.018,hi-lo);
+  if(k>=0&&k<=1.26)furthest=Math.max(furthest,k)
+ }
+ if(furthest>s.progress)extendSection(s,furthest>.947?1:furthest)
+}
 
 // Free Pack - VR Hands (Rigged) by PolyOne Studio. CC BY 4.0, runtime retargeted.
 let modelHands=null;
@@ -6491,7 +6801,7 @@ const down=k=>keys.has('Key'+k);
 function instructions(xr=false,msg=''){
  $('deskTab').classList.toggle('on',!xr);$('xrTab').classList.toggle('on',xr);
  let rows=xr?[
- ['Левый стик / правый','Идти / повернуться'],['Хват у оружия','Взять любой рукой, отпустить для броска'],['X / Y','Анатомия / сброс сцены'],['Курок ведущей руки','Стрельба. Клинки режут движением руки'],['Правый хват','Взять предмет, извлечь клинок, отпустить при взмахе для броска'],['Два хвата','Пустые руки · схватить за две точки и растянуть'],['Левый хват','Держать цель при работе правой рукой'],['Курок свободной руки','Взять запасной магазин'],['Второй хват','Поддержать оружие или перехватить'],['Захваты · оба курка','Наведи лучи, зажми и разведи руки'],['Шар · курки','Правый зарядить, отпустить, левый вернуть']
+ ['Левый стик / правый','Идти / повернуться'],['Хват у оружия','Взять любой рукой, отпустить для броска'],['X / Y','Анатомия / сброс сцены'],['Курок ведущей руки','Стрельба. Клинки режут движением руки'],['Правый хват','Взять предмет, извлечь клинок, отпустить при взмахе для броска'],['Два хвата','Пустые руки · схватить за две точки и растянуть'],['Курок + хват','Извлечь ткань из открытого среза корпуса'],['Левый хват','Держать цель при работе правой рукой'],['Курок свободной руки','Взять запасной магазин'],['Второй хват','Поддержать оружие или перехватить'],['Захваты · оба курка','Наведи лучи, зажми и разведи руки'],['Шар · курки','Правый зарядить, отпустить, левый вернуть']
  ]:[
  ['W A S D · Shift · Ctrl','Ходьба, бег, присесть'],['Мышь · Esc','Осмотр после клика, освободить курсор'],['1 – 9 · Tab · Колесо','Слот, следующая страница, смена оружия'],['ЛКМ','Удерживать для разреза, выстрелить, бросить'],['ПКМ','Извлечь клинок или прицелиться'],['E · Колесо','Поднять / отпустить, изменить расстояние'],['Q','Бросить оружие или предмет'],['R → R → F','Вынуть магазин, вставить, взвести затвор'],['X · G · Z · T','Слои, падение, замедление, сброс'],['8 · ЛКМ + ПКМ','Поочерёдно зажать две точки, развести мышью'],['9 · ЛКМ / ПКМ','Разогнать шар и отпустить / вернуть'],['H · M','Управление, звук']
  ];
@@ -6740,6 +7050,7 @@ function wristInfo(){
  let first=t.name+(t.cap?'   '+(t.ammo+Number(t.chamber))+' / '+t.cap:t.stuck?'    '+Math.round(t.stuck.p.cut*100)+'%':'');
  if(t.type==='edge'&&bladeTouch&&!t.stuck)first+='   '+(bladeTouch.p===melon?Math.round(melon.cut*100)+'%':bladeTouch.p.name);
  if(t.type==='hands'&&nearby){first=nearby.name;next='Зажми хват, чтобы взять'}else if(t.type==='hands'&&!grabs.some(Boolean))next='Оружие справа · хват у предмета';
+ if(t.type==='hands'&&parts.some(p=>p.cutSite&&worldPt(p,p.cutSite.local).distanceTo(support)<.18))next='Курок + хват · взять ткань';
  if(t.cap&&layer)first+='   ·   '+lodgedRounds.filter(o=>o.marker).length+' внутри';
  if(mounts.every(Boolean))next='Двуручный хват';
  if(primary&&t.cap)next=next.replace('Левый','Правый');
